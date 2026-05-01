@@ -23,7 +23,7 @@ def base_preprocess(df):
     return df
 
 
-def feature_engineer_global(df, train_source):
+def feature_engineer_global(df, train_source, is_split=False):
     """Approach 1: Focus on broad market patterns and category stability."""
     df = base_preprocess(df)
 
@@ -70,10 +70,22 @@ def feature_engineer_global(df, train_source):
     if "target_price_log" in df.columns:
         features.append("target_price_log")
 
-    return df[features].fillna(0)
+    cols_to_fill = [f for f in features if f != "price"]
+
+    if is_split:
+        return df[features].fillna(0), df["price"]
+
+    # If is_split is False
+    features.append("price")
+
+    # Fill only the engineered features, leave 'price' as is
+    df_out = df[features].copy()
+    df_out[cols_to_fill] = df_out[cols_to_fill].fillna(0)
+
+    return df_out
 
 
-def feature_engineer_personalized(df, train_source):
+def feature_engineer_personalized(df, train_source, is_split=False):
     """Approach 2: Cleaning focus on Temporal Continuity & Spikes"""
     df = base_preprocess(df)
     train_source = train_source.copy()
@@ -118,4 +130,16 @@ def feature_engineer_personalized(df, train_source):
     if "target_price_log" in df.columns:
         features.append("target_price_log")
 
-    return df[features].fillna(0)
+    cols_to_fill = [f for f in features if f != "price"]
+
+    if is_split:
+        return df[features].fillna(0), df["price"]
+
+    # If is_split is False
+    features.append("price")
+
+    # Fill only the engineered features, leave 'price' as is
+    df_out = df[features].copy()
+    df_out[cols_to_fill] = df_out[cols_to_fill].fillna(0)
+
+    return df_out
