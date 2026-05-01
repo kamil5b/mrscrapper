@@ -24,7 +24,7 @@ def base_preprocess(df):
 
 
 def feature_engineer_global(df, train_source):
-    """Approach 1: Cleaning focus on Group-Level Outliers"""
+    """Approach 1: Focus on broad market patterns and category stability."""
     df = base_preprocess(df)
 
     # Cleaning: Cap category-level stats at 99th percentile to remove 1.66B noise
@@ -51,46 +51,71 @@ def feature_engineer_global(df, train_source):
 
     df = df.merge(cat_stats, on="cat_id", how="left")
 
-    # Remove granular IDs to prevent overfitting on specific "broken" prices
-    return df.drop(columns=["itemId", "modelId"], errors="ignore")
+    # --- STRICT COLUMN FILTERING ---
+    # We only want numeric features that generalize across the whole market
+    features = [
+        "hour",
+        "day_of_week",
+        "day",
+        "month",
+        "is_double_day",
+        "is_payday",
+        "cat_id",
+        "cat_mean_clean",
+        "cat_median_clean",
+        "cat_volatility",
+    ]
+
+    # Include target only if it exists (for training)
+    if "target_price_log" in df.columns:
+        features.append("target_price_log")
+
+    return df[features].fillna(0)
 
 
 def feature_engineer_personalized(df, train_source):
     """Approach 2: Cleaning focus on Temporal Continuity & Spikes"""
     df = base_preprocess(df)
-
-    # Cleaning: Identify 'placeholder' spikes (Z-score > 3) in history before merging
-    # We use log-price for history to stabilize the 1.66B jumps
+    train_source = train_source.copy()
     train_source["log_p"] = np.log1p(train_source["price"])
 
-    # Get Last Known State with cleaned price history
+    # 1. Last Known State
     last_known = (
         train_source.sort_values("capturedAt").groupby("modelId").last().reset_index()
     )
 
-    # Cleaning: If last price is exactly 1.66B, flag it as 'out_of_stock_risk'
+    # The 1.66B price is our 'de facto' stock indicator
     last_known["is_extreme_price"] = (last_known["price"] >= 1660000000).astype(int)
 
-    history_cols = {
-        "price": "prev_price",
-        "log_p": "prev_price_log",
-        "stock": "prev_stock",
-    }
+    # Use only price-related history
+    history_cols = {"price": "prev_price", "log_p": "prev_price_log"}
     last_known = last_known[["modelId", "is_extreme_price"] + list(history_cols.keys())]
     last_known = last_known.rename(columns=history_cols)
 
-    df = df.merge(last_known, on="modelId", how="left")
-
-    # Cleaning: Impute missing ratings/stock with median to avoid NaN errors in XGBoost
-    df["prev_stock"] = df["prev_stock"].fillna(df["prev_stock"].median())
-
-    # Feature: Specific Volatility for this model (from CV stats)
+    # 2. Model Volatility
     model_vol = (
         train_source.groupby("modelId")["log_p"]
         .std()
+        .fillna(0)  # Standardize units if only one record exists
         .rename("model_volatility")
         .reset_index()
     )
+
+    # 3. Merge and Strict Filter
+    df = df.merge(last_known, on="modelId", how="left")
     df = df.merge(model_vol, on="modelId", how="left")
 
-    return df
+    # STRICT COLUMN SELECTION.
+    features = [
+        "modelId",
+        "hour",
+        "day_of_week",
+        "prev_price_log",
+        "is_extreme_price",
+        "model_volatility",
+    ]
+
+    if "target_price_log" in df.columns:
+        features.append("target_price_log")
+
+    return df[features].fillna(0)
