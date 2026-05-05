@@ -3,7 +3,7 @@ import uuid
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
-from api.db import load_csv, save_dataset
+from api.db import load_csv, load_latest_train_agg_store, save_dataset
 from api.schemas import (
     DataProcessingRequest,
     DataProcessingResponse,
@@ -41,8 +41,25 @@ def data_processing(request: DataProcessingRequest):
                 status_code=422, detail=f"Failed to clean dataframe: {exc}"
             )
 
+        agg_store = load_latest_train_agg_store()
+        if agg_store is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No train dataset found. Run /data-processing with dataType='train' first.",
+            )
+
+        try:
+            df_test = merge_historical_features(df_clean, agg_store)
+            df_test = add_temporal_features(df_test)
+            df_test = add_derived_features(df_test)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Feature engineering on test data failed: {exc}",
+            )
+
         test_id = str(uuid.uuid4())
-        save_dataset(test_id, "test", df_clean, source_csv_id=request.csvId)
+        save_dataset(test_id, "test", df_test, source_csv_id=request.csvId)
         return DataProcessingResponse(
             message="Test dataset processed and stored.",
             data=[ProcessedDataset(dataType="test", id=test_id)],

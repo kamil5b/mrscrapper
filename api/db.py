@@ -44,6 +44,14 @@ def init_db() -> None:
                 source_csv_id   TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS model_runs (
+                id              TEXT PRIMARY KEY,
+                run_dir         TEXT NOT NULL,
+                agg_store_path  TEXT NOT NULL,
+                created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
 
 
 # ── csv_files ──────────────────────────────────────────────────────────────────
@@ -109,3 +117,41 @@ def load_dataset(dataset_id: str) -> dict | None:
         "val_id": val_id,
         "source_csv_id": source_csv_id,
     }
+
+
+def load_latest_train_agg_store() -> dict | None:
+    """Return the agg_store from the most recently saved train dataset."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT agg_store_data FROM datasets
+               WHERE data_type = 'train'
+               ORDER BY rowid DESC LIMIT 1""",
+        ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return pickle.loads(row[0])
+
+
+# ── model_runs ─────────────────────────────────────────────────────────────────
+
+
+def save_model_run(run_id: str, run_dir: str, agg_store_path: str) -> None:
+    """Record the file paths of a completed training run."""
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO model_runs (id, run_dir, agg_store_path)
+               VALUES (?, ?, ?)""",
+            (run_id, run_dir, agg_store_path),
+        )
+
+
+def load_latest_model_run() -> dict | None:
+    """Return the run_dir and agg_store_path of the most recently saved run."""
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT id, run_dir, agg_store_path FROM model_runs
+               ORDER BY created_at DESC LIMIT 1"""
+        ).fetchone()
+    if row is None:
+        return None
+    return {"run_id": row[0], "run_dir": row[1], "agg_store_path": row[2]}

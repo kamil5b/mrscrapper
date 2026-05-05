@@ -17,7 +17,18 @@ A scraping outage caused all product prices to go missing for a period of time. 
 │   ├── persistence.py       # Save/load models and agg_store
 │   ├── pipeline.py          # run_pipeline(), build_experiment(), infer(), MODEL_REGISTRY
 │   └── visualization.py     # Feature importance, delta plots, error line plots
+├── api/
+│   ├── app.py               # FastAPI application, router registration
+│   ├── db.py                # SQLite store for CSVs, datasets, and model run paths
+│   ├── storage.py           # In-memory model registry cache (warm session only)
+│   ├── schemas.py           # Pydantic request/response models
+│   └── routes/
+│       ├── upload.py        # POST /upload
+│       ├── data_processing.py # POST /data-processing
+│       ├── train.py         # POST /train
+│       └── test_csv.py      # POST /test-csv
 ├── main.py                  # CLI entry point: `train` and `predict` modes
+├── main_api.py              # API entry point: starts uvicorn server
 ├── Data_Exploration.ipynb   # EDA: distributions, drift, volatility, category analysis
 ├── MrScrapper_Test.ipynb    # Full experiment: all model training runs and result outputs
 ├── requirements.txt
@@ -61,6 +72,116 @@ Available model keys: `naive`, `lgbm_global`, `lgbm_sp`, `lgbm_sp_v2`, `xgb_glob
 ### 5. Reproduce model artifacts
 
 Since model files are not committed (large binaries), re-run `python main.py train`. Training is deterministic with `seed=422`. Expected runtime on CPU: ~10–20 minutes for all models.
+
+### 6. Run the REST API
+
+```bash
+python main_api.py
+```
+
+Or with Docker:
+
+```bash
+docker build -t price-anomaly .
+docker run -p 8000:8000 price-anomaly
+```
+
+API docs available at `http://localhost:8000/docs` (Swagger UI).
+
+---
+
+## REST API
+
+The service exposes a full pipeline over HTTP — upload a CSV, process it, train models, and run inference without touching the CLI.
+
+### Endpoints
+
+#### `POST /upload`
+Upload a raw CSV file. Returns a `csvId` used in subsequent calls.
+
+```
+Content-Type: multipart/form-data
+Body: file=<csv file>
+
+Response: { "id": "<csvId>" }
+```
+
+#### `POST /data-processing`
+Clean, split, and build aggregation features from an uploaded CSV.
+
+```json
+{
+  "csvId": "<csvId from /upload>",
+  "dataType": "train" | "test",
+  "valOptions": {
+    "valDays": 7,
+    "preventColdStart": false
+  }
+}
+```
+
+- For `dataType: "train"`: cleans, clips outliers, optionally splits into train/val, builds `agg_store`, runs full feature engineering. Returns `train` and (optionally) `validation` dataset IDs.
+- For `dataType: "test"`: cleans, then loads the latest `agg_store` from the DB and runs full feature engineering (merge historical features, temporal, derived). The result is a fully-featured dataset ready for inference — no feature work happens at `/test-csv` time.
+
+#### `POST /train`
+Train one or more models on a processed train dataset.
+
+```json
+{
+  "csvId": "<train dataset id from /data-processing>",
+  "models": ["lgbm_global", "lgbm_sp_v2", "catboost_global"],
+  "seed": 422
+}
+```
+
+Valid model keys: `naive`, `lgbm_global`, `lgbm_sp`, `lgbm_sp_v2`, `xgb_global`, `xgb_sp`, `xgb_sp_v2`, `catboost_global`, `catboost_sp`, `catboost_sp_v2`, `catboost_sp_v3`, `ensemble`.
+
+Returns evaluation metrics if a validation split was created during `/data-processing`.
+
+#### `POST /test-csv`
+Run inference on a processed test dataset using the in-memory trained models.
+
+```json
+{
+  "csvId": "<test dataset id from /data-processing>",
+  "models": ["lgbm_sp_v2"],
+  "withEvaluation": false
+}
+```
+
+Set `withEvaluation: true` only if the test CSV has a non-null `price` column (e.g. for a labelled validation set).
+
+Returns a list of predictions per model:
+```json
+{
+  "y_preds": [
+    { "modelName": "lgbm_sp_v2", "result": [19900000, 25500000, ...] }
+  ],
+  "evaluations": null
+}
+```
+
+#### `GET /health`
+Liveness check. Returns `{ "status": "ok" }`.
+
+### Typical API Workflow
+
+```
+1. POST /upload           → { id: "csv-train" }         upload train CSV
+2. POST /upload           → { id: "csv-test" }          upload test CSV
+3. POST /data-processing  → { train_id, val_id }        clean + split + agg_store + features
+     csvId: "csv-train", dataType: "train"
+4. POST /data-processing  → { test_id }                 clean + load agg_store + features
+     csvId: "csv-test",  dataType: "test"               (requires step 3 first)
+5. POST /train            → { evaluations: [...] }      train models, save to disk, record in DB
+     csvId: train_id
+6. POST /test-csv         → { y_preds: [...] }          load pre-built features, run inference
+     csvId: test_id                                     (auto-reloads from disk after restart)
+```
+
+**Step ordering note:** `/data-processing` for test (step 4) must come after the train processing (step 3) because it depends on the `agg_store` built in step 3. `/train` (step 5) can run before or after step 4 — both read from the DB independently.
+
+> **Persistence:** Models are saved to disk under `artefacts/<run_id>/` after every `/train` call, and the run path is recorded in the DB. On server restart, the first `/test-csv` call automatically reloads the latest run from disk — no retraining needed.
 
 ---
 

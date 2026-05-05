@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
-from api.db import load_dataset
+from api.db import load_dataset, load_latest_model_run
 from api.schemas import (
     EvaluationResult,
     ModelPrediction,
@@ -17,23 +17,11 @@ from src.features import (
     SHOP_PRODUCT_FEATURES,
     SHOP_PRODUCT_FEATURES_V2,
 )
+from src.persistence import load_agg_store, load_experiment
 from src.pipeline import MODEL_REGISTRY
-from src.preprocessing import (
-    add_derived_features,
-    add_temporal_features,
-    merge_historical_features,
-)
 from src.training import predict_log
 
 router = APIRouter()
-
-
-def _apply_feature_engineering(df_clean: pd.DataFrame, agg_store: dict) -> pd.DataFrame:
-    """Apply the test-time feature engineering pipeline (mirrors infer() in pipeline.py)."""
-    df = merge_historical_features(df_clean, agg_store)
-    df = add_temporal_features(df)
-    df = add_derived_features(df)
-    return df
 
 
 def _predict_single_model(
@@ -91,25 +79,28 @@ def test_csv(request: TestCsvRequest):
             detail=f"Dataset '{request.csvId}' is not a test dataset (got '{entry.get('data_type')}').",
         )
 
-    # ── Lookup trained models ──────────────────────────────────────────────────
+    # ── Lookup trained models (warm cache or reload from disk) ────────────────
     if not model_registry_store:
-        raise HTTPException(
-            status_code=400,
-            detail="No trained models found. Call POST /train first.",
-        )
+        run = load_latest_model_run()
+        if run is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No trained models found. Call POST /train first.",
+            )
+        try:
+            models = load_experiment(run["run_dir"])
+            agg_store = load_agg_store(run["agg_store_path"])
+            model_registry_store.update({"models": models, "agg_store": agg_store})
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to reload models from disk: {exc}",
+            )
 
     models: dict = model_registry_store["models"]
-    agg_store: dict = model_registry_store["agg_store"]
 
-    # ── Feature engineering on test data ──────────────────────────────────────
-    df_clean: pd.DataFrame = entry["df"]
-    try:
-        df_feat = _apply_feature_engineering(df_clean, agg_store)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Feature engineering on test data failed: {exc}",
-        )
+    # ── Feature engineering already done at /data-processing time ─────────────────
+    df_feat: pd.DataFrame = entry["df"]
 
     # Validate requested model keys
     unknown = set(request.models) - set(MODEL_REGISTRY)
@@ -173,7 +164,7 @@ def test_csv(request: TestCsvRequest):
     # ── Optional evaluation (requires 'price' column) ─────────────────────────
     evaluations: list[EvaluationResult] | None = None
     if request.withEvaluation:
-        if "price" not in df_clean.columns or df_clean["price"].isna().all():
+        if "price" not in df_feat.columns or df_feat["price"].isna().all():
             raise HTTPException(
                 status_code=400,
                 detail="withEvaluation=true requires a non-null 'price' column in the test CSV.",

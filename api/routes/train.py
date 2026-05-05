@@ -1,10 +1,15 @@
+import uuid
+
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
-from api.db import load_dataset
+from api.db import load_dataset, save_model_run
 from api.schemas import EvaluationResult, TrainRequest, TrainResponse
 from api.storage import model_registry_store
+from src.persistence import save_agg_store, save_experiment
 from src.pipeline import build_experiment
+
+ARTEFACTS_DIR = "artefacts"
 
 router = APIRouter()
 
@@ -50,6 +55,12 @@ def train(request: TrainRequest):
 
     model_registry_store.clear()
     model_registry_store.update({"models": models, "agg_store": agg_store})
+
+    # ── Persist to disk and record in DB ─────────────────────────────────
+    run_id = str(uuid.uuid4())
+    run_dir = save_experiment(models, output_dir=ARTEFACTS_DIR, run_name=run_id)
+    agg_path = save_agg_store(agg_store, run_dir / "agg_store")
+    save_model_run(run_id, str(run_dir), str(agg_path))
 
     evaluations: list[EvaluationResult] | None = None
     if results:
