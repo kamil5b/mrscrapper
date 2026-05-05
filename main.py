@@ -26,6 +26,7 @@ def train() -> None:
         val_days=7,
         clip_outliers=True,
         prevent_cold_start=False,
+        # split=False,   # ← uncomment to train on the full dataset (no val)
     )
 
     # persist the agg_store — needed at inference time to rebuild features

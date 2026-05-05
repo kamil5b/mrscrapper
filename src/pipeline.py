@@ -43,47 +43,83 @@ def run_pipeline(
     val_days: int = 7,
     clip_outliers: bool = True,
     prevent_cold_start: bool = False,
+    split: bool = True,
 ) -> tuple:
-    print("=" * 50)
-    print("Step 1/7: Cleaning...")
+    """
+    Parameters
+    ----------
+    train_raw, test_raw   : raw DataFrames straight from CSV.
+    val_days              : how many trailing days to hold out as validation.
+                            Ignored when *split=False*.
+    clip_outliers         : whether to clip price outliers on the train set.
+    prevent_cold_start    : drop val rows whose IDs never appeared in train.
+    split                 : when False the entire cleaned train set is used for
+                            training (no validation split).  ``df_val`` in the
+                            returned tuple will be an empty DataFrame.
+
+    Returns
+    -------
+    df_train, df_val, df_test, agg_store
+    """
+    total_steps = 6 if not split else 7
+    step = 0
+
+    def _step(msg: str) -> None:
+        nonlocal step
+        step += 1
+        print("=" * 50)
+        print(f"Step {step}/{total_steps}: {msg}")
+
+    # ── 1. Clean ──────────────────────────────────────────────────────────────
+    _step("Cleaning...")
     train_clean = clean_dataframe(train_raw)
     test_clean = clean_dataframe(test_raw)
 
-    print("=" * 50)
-    print(f"Step 2/7: Temporal split (val={val_days}d)...")
-    df_train, df_val = make_time_split(
-        train_clean, val_days=val_days, prevent_cold_start=prevent_cold_start
-    )
+    # ── 2. Split (optional) ───────────────────────────────────────────────────
+    if split:
+        _step(f"Temporal split (val={val_days}d)...")
+        df_train, df_val = make_time_split(
+            train_clean, val_days=val_days, prevent_cold_start=prevent_cold_start
+        )
+    else:
+        _step("Split skipped — using full dataset for training.")
+        df_train = train_clean
+        df_val = pd.DataFrame()  # empty, signals "no validation"
+        print(f"  Train : {len(df_train):,} rows (all data)")
 
-    print("=" * 50)
+    # ── 3. Clip outliers (train only) ─────────────────────────────────────────
     if clip_outliers:
-        print("Step 3/7: Clipping outliers (train only)...")
+        _step("Clipping outliers (train only)...")
         df_train = clip_price_outliers(df_train)
     else:
-        print("Step 3/7: Skipping outlier clip...")
+        _step("Skipping outlier clip.")
 
-    print("=" * 50)
-    print("Step 4/7: Building agg features (train only)...")
+    # ── 4. Build agg features (train only — no leakage) ───────────────────────
+    _step("Building agg features (train only)...")
     agg_store = build_historical_agg_features(df_train)
 
-    print("=" * 50)
-    print("Step 5/7: Merging features...")
+    # ── 5. Merge historical features ─────────────────────────────────────────
+    _step("Merging historical features...")
     df_train = merge_historical_features(df_train, agg_store)
-    df_val = merge_historical_features(df_val, agg_store)
+    if not df_val.empty:
+        df_val = merge_historical_features(df_val, agg_store)
     df_test = merge_historical_features(test_clean, agg_store)
 
-    print("=" * 50)
-    print("Step 6/7: Temporal + derived features...")
+    # ── 6. Temporal + derived features ───────────────────────────────────────
+    _step("Temporal + derived features...")
     df_train = add_derived_features(add_temporal_features(df_train))
-    df_val = add_derived_features(add_temporal_features(df_val))
+    if not df_val.empty:
+        df_val = add_derived_features(add_temporal_features(df_val))
     df_test = add_derived_features(add_temporal_features(df_test))
 
-    print("=" * 50)
-    print("Step 7/7: Log-transforming target...")
+    # ── 7. Log-transform target ───────────────────────────────────────────────
+    _step("Log-transforming target...")
     df_train = add_log_target(df_train)
-    df_val = add_log_target(df_val)
+    if not df_val.empty:
+        df_val = add_log_target(df_val)
 
-    print(f"\nTrain:{df_train.shape} | Val:{df_val.shape} | Test:{df_test.shape}")
+    val_shape = df_val.shape if not df_val.empty else "(none)"
+    print(f"\nTrain:{df_train.shape} | Val:{val_shape} | Test:{df_test.shape}")
     return df_train, df_val, df_test, agg_store
 
 
@@ -94,6 +130,7 @@ def sliding_window_retrain(
     window_days: int = 90,
     val_days: int = 7,
     clip_outliers: bool = True,
+    split: bool = True,
     date_col: str = "capturedAt",
 ) -> tuple:
     print("=" * 50)
@@ -119,6 +156,7 @@ def sliding_window_retrain(
         test_raw=df_test,
         val_days=val_days,
         clip_outliers=clip_outliers,
+        split=split,
     )
 
 
@@ -304,27 +342,30 @@ def build_experiment(
     test_preds: dict = {}
     models: dict = {}
 
+    has_val = not df_val.empty
+
     y_train = df_train["log_price"]
-    y_val_log = df_val["log_price"]
-    y_val = df_val["price"]
+    y_val_log = df_val["log_price"] if has_val else pd.Series(dtype=float)
+    y_val = df_val["price"] if has_val else None
 
     # ── Pre-build all feature slices and encoded variants up-front ────────────
-    # Only the slices actually needed for the requested keys are used; building
-    # them all is cheap compared to training.
+    def _val_slice(cols):
+        return df_val[cols] if has_val else pd.DataFrame(columns=cols)
+
     X: dict = {
         "global": (
             df_train[GLOBAL_FEATURES],
-            df_val[GLOBAL_FEATURES],
+            _val_slice(GLOBAL_FEATURES),
             df_test[GLOBAL_FEATURES],
         ),
         "sp": (
             df_train[SHOP_PRODUCT_FEATURES],
-            df_val[SHOP_PRODUCT_FEATURES],
+            _val_slice(SHOP_PRODUCT_FEATURES),
             df_test[SHOP_PRODUCT_FEATURES],
         ),
         "sp_v2": (
             df_train[SHOP_PRODUCT_FEATURES_V2],
-            df_val[SHOP_PRODUCT_FEATURES_V2],
+            _val_slice(SHOP_PRODUCT_FEATURES_V2),
             df_test[SHOP_PRODUCT_FEATURES_V2],
         ),
     }
@@ -368,14 +409,15 @@ def build_experiment(
 
         # ── naive ──────────────────────────────────────────────────────────
         if key == "naive":
-            val_naive = (
-                df_val["last_known_price"].fillna(df_val["item_price_mean"]).values
-            )
-            val_preds["naive"] = val_naive
             test_preds["naive"] = (
                 df_test["last_known_price"].fillna(df_test["item_price_mean"]).values
             )
-            results["naive"] = evaluate(y_val.values, val_naive, label)
+            if has_val:
+                val_naive = (
+                    df_val["last_known_price"].fillna(df_val["item_price_mean"]).values
+                )
+                val_preds["naive"] = val_naive
+                results["naive"] = evaluate(y_val.values, val_naive, label)
             continue
 
         # ── ensemble (depends on lgbm_global + lgbm_sp already trained) ────
@@ -386,14 +428,17 @@ def build_experiment(
             X_val_g, X_test_g = X["global"][1], X["global"][2]
             X_val_sp_int, X_test_sp_int = X_sp_int[1], X_sp_int[2]
 
-            obs_val = X_val_g["model_obs_count"].fillna(0).values
-            w_sp_val = np.clip(obs_val / (obs_val + 50), 0, 1)
-            log_g_val = predict_log(models["lgbm_global"], X_val_g, "lgbm")
-            log_sp_val = predict_log(models["lgbm_sp"], X_val_sp_int, "lgbm")
-            val_preds["ensemble"] = np.expm1(
-                (1 - w_sp_val) * log_g_val + w_sp_val * log_sp_val
-            )
-            results["ensemble"] = evaluate(y_val.values, val_preds["ensemble"], label)
+            if has_val:
+                obs_val = X_val_g["model_obs_count"].fillna(0).values
+                w_sp_val = np.clip(obs_val / (obs_val + 50), 0, 1)
+                log_g_val = predict_log(models["lgbm_global"], X_val_g, "lgbm")
+                log_sp_val = predict_log(models["lgbm_sp"], X_val_sp_int, "lgbm")
+                val_preds["ensemble"] = np.expm1(
+                    (1 - w_sp_val) * log_g_val + w_sp_val * log_sp_val
+                )
+                results["ensemble"] = evaluate(
+                    y_val.values, val_preds["ensemble"], label
+                )
 
             obs_test = X_test_g["model_obs_count"].fillna(0).values
             w_sp_test = np.clip(obs_test / (obs_test + 50), 0, 1)
@@ -419,9 +464,10 @@ def build_experiment(
         else:
             raise ValueError(f"Unknown trainer {trainer!r} for key {key!r}")
 
-        val_preds[key] = np.expm1(predict_log(model, X_val, trainer))
         test_preds[key] = np.expm1(predict_log(model, X_test, trainer))
-        results[key] = evaluate(y_val.values, val_preds[key], label)
+        if has_val:
+            val_preds[key] = np.expm1(predict_log(model, X_val, trainer))
+            results[key] = evaluate(y_val.values, val_preds[key], label)
         models[key] = model
 
     if save_dir is not None:
