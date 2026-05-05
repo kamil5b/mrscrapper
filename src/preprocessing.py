@@ -15,8 +15,11 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         "is_preferred_plus_seller",
     ]
     for col in bool_cols:
-        if col in df.columns and df[col].dtype == object:
-            df[col] = df[col].map({"t": 1, "f": 0})
+        if col not in df.columns:
+            continue
+        df[col] = df[col].map(
+            lambda x: 1 if x in (1, True, "t", "true", "True", "1") else 0
+        )
 
     df = df.drop(columns=["stock", "normal_stock"], errors="ignore")
 
