@@ -84,7 +84,7 @@ def test_csv(request: TestCsvRequest):
             status_code=404,
             detail=f"Dataset id '{request.csvId}' not found.",
         )
-    if entry.get("data_type") != "test":
+    if entry.get("data_type") == "train":
         raise HTTPException(
             status_code=400,
             detail=f"Dataset '{request.csvId}' is not a test dataset (got '{entry.get('data_type')}').",
