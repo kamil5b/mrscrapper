@@ -3,13 +3,13 @@ import uuid
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
+from api.db import load_csv, save_dataset
 from api.schemas import (
     DataProcessingRequest,
     DataProcessingResponse,
     DataType,
     ProcessedDataset,
 )
-from api.storage import agg_store_registry, csv_store, dataset_store
 from src.preprocessing import (
     add_derived_features,
     add_log_target,
@@ -26,18 +26,14 @@ router = APIRouter()
 
 @router.post("/data-processing", response_model=DataProcessingResponse)
 def data_processing(request: DataProcessingRequest):
-    if request.csvId not in csv_store:
+    raw_df = load_csv(request.csvId)
+    if raw_df is None:
         raise HTTPException(
             status_code=404, detail=f"CSV id '{request.csvId}' not found."
         )
 
-    raw_df: pd.DataFrame = csv_store[request.csvId]
-
     # ── TEST path ──────────────────────────────────────────────────────────────
     if request.dataType == DataType.test:
-        test_id = str(uuid.uuid4())
-        # Store raw (just cleaned) so feature engineering can be applied later
-        # using the agg_store from the relevant training run.
         try:
             df_clean = clean_dataframe(raw_df)
         except Exception as exc:
@@ -45,11 +41,8 @@ def data_processing(request: DataProcessingRequest):
                 status_code=422, detail=f"Failed to clean dataframe: {exc}"
             )
 
-        dataset_store[test_id] = {
-            "df": df_clean,
-            "data_type": "test",
-            "source_csv_id": request.csvId,
-        }
+        test_id = str(uuid.uuid4())
+        save_dataset(test_id, "test", df_clean, source_csv_id=request.csvId)
         return DataProcessingResponse(
             message="Test dataset processed and stored.",
             data=[ProcessedDataset(dataType="test", id=test_id)],
@@ -64,7 +57,6 @@ def data_processing(request: DataProcessingRequest):
             status_code=422, detail=f"Failed to clean/clip dataframe: {exc}"
         )
 
-    # Temporal split (optional)
     val_options = request.valOptions
     do_split = val_options is not None
 
@@ -81,7 +73,6 @@ def data_processing(request: DataProcessingRequest):
         df_train_raw = df_clean
         df_val_raw = pd.DataFrame()
 
-    # Build agg features from training portion only (no leakage)
     try:
         agg_store = build_historical_agg_features(df_train_raw)
     except Exception as exc:
@@ -89,7 +80,6 @@ def data_processing(request: DataProcessingRequest):
             status_code=422, detail=f"Building agg features failed: {exc}"
         )
 
-    # Feature engineering — train
     try:
         df_train = merge_historical_features(df_train_raw, agg_store)
         df_train = add_temporal_features(df_train)
@@ -100,7 +90,6 @@ def data_processing(request: DataProcessingRequest):
             status_code=422, detail=f"Feature engineering on train failed: {exc}"
         )
 
-    # Feature engineering — validation (if split)
     val_id: str | None = None
     if do_split and not df_val_raw.empty:
         try:
@@ -114,18 +103,17 @@ def data_processing(request: DataProcessingRequest):
                 detail=f"Feature engineering on validation failed: {exc}",
             )
         val_id = str(uuid.uuid4())
-        dataset_store[val_id] = {"df": df_val, "data_type": "validation"}
+        save_dataset(val_id, "validation", df_val, source_csv_id=request.csvId)
 
     train_id = str(uuid.uuid4())
-    dataset_store[train_id] = {
-        "df": df_train,
-        "data_type": "train",
-        "val_id": val_id,
-        "agg_store": agg_store,
-        "source_csv_id": request.csvId,
-    }
-    # Also persist agg_store separately for easy lookup
-    agg_store_registry[train_id] = agg_store
+    save_dataset(
+        train_id,
+        "train",
+        df_train,
+        agg_store=agg_store,
+        val_id=val_id,
+        source_csv_id=request.csvId,
+    )
 
     result_data = [ProcessedDataset(dataType="train", id=train_id)]
     if val_id:

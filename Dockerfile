@@ -16,4 +16,6 @@ COPY main_api.py .
 
 EXPOSE 8000
 
+VOLUME ["/app/data"]
+
 CMD ["python", "main_api.py"]

@@ -2,13 +2,14 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, HTTPException
 
+from api.db import load_dataset
 from api.schemas import (
     EvaluationResult,
     ModelPrediction,
     TestCsvRequest,
     TestCsvResponse,
 )
-from api.storage import dataset_store, model_registry_store
+from api.storage import model_registry_store
 from src.evaluation import evaluate
 from src.features import (
     CAT_IDS,
@@ -78,7 +79,7 @@ def _predict_single_model(
 @router.post("/test-csv", response_model=TestCsvResponse)
 def test_csv(request: TestCsvRequest):
     # ── Lookup test dataset ────────────────────────────────────────────────────
-    entry = dataset_store.get(request.csvId)
+    entry = load_dataset(request.csvId)
     if entry is None:
         raise HTTPException(
             status_code=404,
