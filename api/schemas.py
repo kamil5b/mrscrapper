@@ -38,6 +38,7 @@ class TrainRequest(BaseModel):
     csvId: str  # train dataset id (from /data-processing output)
     models: List[str]
     seed: Optional[int] = None
+    parallelTraining: bool = False
 
 
 class EvaluationResult(BaseModel):

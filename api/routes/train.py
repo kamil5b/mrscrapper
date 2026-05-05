@@ -47,6 +47,7 @@ def train(request: TrainRequest):
             df_test=df_test_for_exp,
             seed=request.seed,
             model_keys=request.models,
+            parallel=request.parallelTraining,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

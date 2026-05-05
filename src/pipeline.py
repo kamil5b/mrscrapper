@@ -311,6 +311,7 @@ def build_experiment(
     model_keys: list[str] | None = None,
     save_dir: str | Path | None = None,
     run_name: str = "experiment",
+    parallel: bool = False,
 ) -> tuple:
     """
     Train and evaluate models.
@@ -326,6 +327,10 @@ def build_experiment(
     save_dir   : if given, all trained models are saved to
                  ``save_dir/<run_name>/`` via :func:`save_experiment`.
     run_name   : sub-directory name used when *save_dir* is set.
+    parallel   : if True, standard trainable models are submitted to a
+                 ThreadPoolExecutor and trained concurrently.  ``naive`` and
+                 ``ensemble`` always run sequentially (ensemble depends on
+                 lgbm_global + lgbm_sp being finished first).
 
     Returns
     -------
@@ -398,7 +403,65 @@ def build_experiment(
     }
 
     # ── Train / evaluate each key ─────────────────────────────────────────────
-    for key in keys:
+    # Keys that cannot be parallelised: naive (no training) and ensemble
+    # (depends on lgbm_global + lgbm_sp results).
+    SEQUENTIAL_KEYS = {"naive", "ensemble"}
+    parallel_keys = [k for k in keys if k not in SEQUENTIAL_KEYS]
+    sequential_keys = [k for k in keys if k in SEQUENTIAL_KEYS]
+
+    def _train_single(key: str) -> tuple[str, object | None, dict, dict]:
+        """Train one standard model and return (key, model, val_p, test_p)."""
+        spec = MODEL_REGISTRY[key]
+        trainer = spec["trainer"]
+        fs = spec["feature_set"]
+        enc = spec.get("encode")
+        kwargs = {**spec.get("train_kwargs", {}), "seed": seed}
+        X_train_k, X_val_k, X_test_k = _get_X(fs, enc)
+
+        print(f"\n{'─' * 50}\n  {key}\n{'─' * 50}")
+
+        if trainer == "lgbm":
+            model = train_lgbm(X_train_k, y_train, X_val_k, y_val_log, **kwargs)
+        elif trainer == "xgb":
+            model = train_xgb(X_train_k, y_train, X_val_k, y_val_log, **kwargs)
+        elif trainer == "catboost":
+            model = train_catboost(X_train_k, y_train, X_val_k, y_val_log, **kwargs)
+        else:
+            raise ValueError(f"Unknown trainer {trainer!r} for key {key!r}")
+
+        t_preds = np.expm1(predict_log(model, X_test_k, trainer))
+        v_preds = None
+        v_result = None
+        if has_val:
+            v_preds = np.expm1(predict_log(model, X_val_k, trainer))
+            v_result = evaluate(y_val.values, v_preds, spec["label"])
+        return key, model, v_preds, v_result, t_preds
+
+    # ── Run trainable models (parallel or sequential) ──────────────────────────
+    if parallel and parallel_keys:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        print(f"\nParallel training: {parallel_keys}")
+        with ThreadPoolExecutor() as executor:
+            futures = {executor.submit(_train_single, k): k for k in parallel_keys}
+            for future in as_completed(futures):
+                key, model, v_preds, v_result, t_preds = future.result()
+                models[key] = model
+                test_preds[key] = t_preds
+                if has_val and v_preds is not None:
+                    val_preds[key] = v_preds
+                    results[key] = v_result
+    else:
+        for key in parallel_keys:
+            key, model, v_preds, v_result, t_preds = _train_single(key)
+            models[key] = model
+            test_preds[key] = t_preds
+            if has_val and v_preds is not None:
+                val_preds[key] = v_preds
+                results[key] = v_result
+
+    # ── Sequential keys (naive + ensemble) ────────────────────────────────────
+    for key in sequential_keys:
         spec = MODEL_REGISTRY[key]
         label = spec["label"]
         trainer = spec["trainer"]
@@ -449,26 +512,7 @@ def build_experiment(
             )
             continue
 
-        # ── standard trained model ──────────────────────────────────────────
-        fs = spec["feature_set"]
-        enc = spec.get("encode")
-        kwargs = {**spec.get("train_kwargs", {}), "seed": seed}
-        X_train, X_val, X_test = _get_X(fs, enc)
-
-        if trainer == "lgbm":
-            model = train_lgbm(X_train, y_train, X_val, y_val_log, **kwargs)
-        elif trainer == "xgb":
-            model = train_xgb(X_train, y_train, X_val, y_val_log, **kwargs)
-        elif trainer == "catboost":
-            model = train_catboost(X_train, y_train, X_val, y_val_log, **kwargs)
-        else:
-            raise ValueError(f"Unknown trainer {trainer!r} for key {key!r}")
-
-        test_preds[key] = np.expm1(predict_log(model, X_test, trainer))
-        if has_val:
-            val_preds[key] = np.expm1(predict_log(model, X_val, trainer))
-            results[key] = evaluate(y_val.values, val_preds[key], label)
-        models[key] = model
+        # ensemble is always last in sequential_keys, standard models already done
 
     if save_dir is not None:
         print(f"\n{'=' * 50}")
