@@ -121,7 +121,7 @@ Clean, split, and build aggregation features from an uploaded CSV.
 ```
 
 - For `dataType: "train"`: cleans, clips outliers, optionally splits into train/val, builds `agg_store`, runs full feature engineering. Returns `train` and (optionally) `validation` dataset IDs.
-- For `dataType: "test"`: cleans, then loads the latest `agg_store` from the DB and runs full feature engineering (merge historical features, temporal, derived). The result is a fully-featured dataset ready for inference — no feature work happens at `/test-csv` time.
+- For `dataType: "test"`: cleans, then loads the latest `agg_store` from the DB and runs full feature engineering (merge historical features, temporal, derived). The result is a fully-featured dataset ready for inference — no feature work happens at `/test-csv` time. **Must be called after the train `/data-processing` so the `agg_store` exists.**
 
 #### `POST /train`
 Train one or more models on a processed train dataset.
@@ -130,56 +130,121 @@ Train one or more models on a processed train dataset.
 {
   "csvId": "<train dataset id from /data-processing>",
   "models": ["lgbm_global", "lgbm_sp_v2", "catboost_global"],
-  "seed": 422
+  "seed": 422,
+  "parallelTraining": false
 }
 ```
 
-Valid model keys: `naive`, `lgbm_global`, `lgbm_sp`, `lgbm_sp_v2`, `xgb_global`, `xgb_sp`, `xgb_sp_v2`, `catboost_global`, `catboost_sp`, `catboost_sp_v2`, `catboost_sp_v3`, `ensemble`.
-
-Returns evaluation metrics if a validation split was created during `/data-processing`.
+- `models`: any combination of `naive`, `lgbm_global`, `lgbm_sp`, `lgbm_sp_v2`, `xgb_global`, `xgb_sp`, `xgb_sp_v2`, `catboost_global`, `catboost_sp`, `catboost_sp_v2`, `catboost_sp_v3`, `ensemble`.
+- `parallelTraining`: when `true`, all standard models are submitted to a `ThreadPoolExecutor` and trained concurrently. `naive` and `ensemble` always run sequentially (`ensemble` depends on `lgbm_global` + `lgbm_sp` finishing first).
+- Returns evaluation metrics per model if a validation split was created during `/data-processing`.
+- Models are saved to disk under `artefacts/<run_id>/` and the path is recorded in the DB — surviving server restarts.
 
 #### `POST /test-csv`
-Run inference on a processed test dataset using the in-memory trained models.
+Run inference on a processed test dataset. Supports multiple models in a single request.
 
 ```json
 {
   "csvId": "<test dataset id from /data-processing>",
-  "models": ["lgbm_sp_v2"],
+  "models": ["naive", "lgbm_global", "lgbm_sp_v2"],
   "withEvaluation": false
 }
 ```
 
-Set `withEvaluation: true` only if the test CSV has a non-null `price` column (e.g. for a labelled validation set).
+- `models`: one or more model keys. All are run and returned together.
+- `withEvaluation`: set to `true` only if the test CSV has a non-null `price` column (e.g. a labelled validation set).
+- If a model key is not found or fails, it is **skipped** (not an error) — other models still complete. The `skipped` field in the response lists any skipped keys and reasons.
+- If `model_registry_store` is empty (server restart), the latest run is **automatically reloaded from disk** via the path recorded in the DB.
 
-Returns a list of predictions per model:
 ```json
 {
   "y_preds": [
-    { "modelName": "lgbm_sp_v2", "result": [19900000, 25500000, ...] }
+    { "modelName": "naive",       "result": [19900000, 25500000, ...] },
+    { "modelName": "lgbm_global", "result": [20100000, 24800000, ...] },
+    { "modelName": "lgbm_sp_v2",  "result": [19950000, 25100000, ...] }
   ],
-  "evaluations": null
+  "evaluations": null,
+  "skipped": null
 }
 ```
 
 #### `GET /health`
 Liveness check. Returns `{ "status": "ok" }`.
 
-### Typical API Workflow
+### Full curl Flow
 
-```
-1. POST /upload           → { id: "csv-train" }         upload train CSV
-2. POST /upload           → { id: "csv-test" }          upload test CSV
-3. POST /data-processing  → { train_id, val_id }        clean + split + agg_store + features
-     csvId: "csv-train", dataType: "train"
-4. POST /data-processing  → { test_id }                 clean + load agg_store + features
-     csvId: "csv-test",  dataType: "test"               (requires step 3 first)
-5. POST /train            → { evaluations: [...] }      train models, save to disk, record in DB
-     csvId: train_id
-6. POST /test-csv         → { y_preds: [...] }          load pre-built features, run inference
-     csvId: test_id                                     (auto-reloads from disk after restart)
+**Step 1 — Upload train CSV**
+```bash
+curl -X POST http://localhost:8000/upload \
+  -F "file=@data/ecommerce_price_prediction-train.csv"
+# { "id": "csv-train-id" }
 ```
 
-**Step ordering note:** `/data-processing` for test (step 4) must come after the train processing (step 3) because it depends on the `agg_store` built in step 3. `/train` (step 5) can run before or after step 4 — both read from the DB independently.
+**Step 2 — Upload test CSV**
+```bash
+curl -X POST http://localhost:8000/upload \
+  -F "file=@data/ecommerce_price_prediction-test-3-days.csv"
+# { "id": "csv-test-id" }
+```
+
+**Step 3 — Process train CSV** (clean + split + agg_store + full feature engineering)
+```bash
+curl -X POST http://localhost:8000/data-processing \
+  -H "Content-Type: application/json" \
+  -d '{
+    "csvId": "csv-train-id",
+    "dataType": "train",
+    "valOptions": { "valDays": 7, "preventColdStart": false }
+  }'
+# { "data": [ { "dataType": "train", "id": "train-id" },
+#             { "dataType": "validation", "id": "val-id" } ] }
+```
+
+**Step 4 — Process test CSV** (clean + load agg_store + full feature engineering)
+```bash
+curl -X POST http://localhost:8000/data-processing \
+  -H "Content-Type: application/json" \
+  -d '{
+    "csvId": "csv-test-id",
+    "dataType": "test"
+  }'
+# { "data": [ { "dataType": "test", "id": "test-id" } ] }
+```
+
+**Step 5 — Train models**
+```bash
+curl -X POST http://localhost:8000/train \
+  -H "Content-Type: application/json" \
+  -d '{
+    "csvId": "train-id",
+    "models": ["lgbm_global", "lgbm_sp_v2", "catboost_global"],
+    "seed": 422,
+    "parallelTraining": true
+  }'
+# { "message": "Training complete.", "evaluations": [...] }
+```
+
+**Step 6 — Run inference (multi-model)**
+```bash
+curl -X POST http://localhost:8000/test-csv \
+  -H "Content-Type: application/json" \
+  -d '{
+    "csvId": "test-id",
+    "models": ["naive", "lgbm_global", "lgbm_sp_v2"],
+    "withEvaluation": false
+  }'
+# {
+#   "y_preds": [
+#     { "modelName": "naive",       "result": [...] },
+#     { "modelName": "lgbm_global", "result": [...] },
+#     { "modelName": "lgbm_sp_v2",  "result": [...] }
+#   ],
+#   "evaluations": null,
+#   "skipped": null
+# }
+```
+
+**Step ordering note:** Step 4 (test processing) must come after step 3 (train processing) because it reads the `agg_store` built in step 3. Steps 4 and 5 are independent of each other and can run in either order.
 
 > **Persistence:** Models are saved to disk under `artefacts/<run_id>/` after every `/train` call, and the run path is recorded in the DB. On server restart, the first `/test-csv` call automatically reloads the latest run from disk — no retraining needed.
 
